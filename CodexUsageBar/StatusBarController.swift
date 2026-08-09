@@ -35,12 +35,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
 
-        let titleItem = NSMenuItem(title: "Usage", action: nil, keyEquivalent: "")
-        titleItem.isEnabled = false
-        menu.addItem(titleItem)
-
         if let snapshot = store.snapshot {
-            menu.addItem(disabledItem(snapshot.shortWindowLine))
             menu.addItem(disabledItem(snapshot.weekWindowLine))
             menu.addItem(disabledItem(store.updatedAtText))
 

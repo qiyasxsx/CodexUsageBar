@@ -33,7 +33,7 @@ final class CodexUsageBarApp: NSObject, NSApplicationDelegate {
 
         Task { await store.refresh() }
 
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak store] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak store] _ in
             guard let store else { return }
             Task { @MainActor in
                 await store.refresh()
@@ -43,5 +43,6 @@ final class CodexUsageBarApp: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
+        store?.shutdown()
     }
 }
