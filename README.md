@@ -35,6 +35,8 @@ build/CodexUsageBar.app
 ~/Applications/CodexUsageBar.app
 ```
 
+插件只允许一个运行实例；请从上面的安装路径启动，不要直接打开 `build/` 下的构建产物。
+
 如需改安装目录：
 
 ```bash

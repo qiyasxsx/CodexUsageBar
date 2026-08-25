@@ -18,6 +18,10 @@ final class CodexUsageBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard shouldRunAsSingleInstance() else {
+            return
+        }
+
         let store = UsageStore(provider: CodexUsageProvider())
         let controller = StatusBarController(store: store)
         self.store = store
@@ -44,5 +48,23 @@ final class CodexUsageBarApp: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
         store?.shutdown()
+    }
+
+    private func shouldRunAsSingleInstance() -> Bool {
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier else {
+            return true
+        }
+
+        let currentProcessID = ProcessInfo.processInfo.processIdentifier
+        let hasOtherInstance = NSRunningApplication
+            .runningApplications(withBundleIdentifier: bundleIdentifier)
+            .contains { $0.processIdentifier != currentProcessID }
+
+        guard !hasOtherInstance else {
+            NSApplication.shared.terminate(nil)
+            return false
+        }
+
+        return true
     }
 }
