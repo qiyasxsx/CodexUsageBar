@@ -244,6 +244,7 @@ final class DesktopComposerSettingsController: ThreadSettingsControlling, @unche
             throw ThreadSettingsControllerError.accessibilityPermissionRequired
         }
         guard let desktop = Self.desktopApplication() else {
+            AppLogger.write("Desktop resolver could not identify exactly one supported process")
             throw ThreadSettingsControllerError.desktopUnavailable
         }
         let targetTitle = visibleTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -389,13 +390,23 @@ final class DesktopComposerSettingsController: ThreadSettingsControlling, @unche
             }
         }
         try ensureCanContinue(shouldContinue)
-        desktop.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
-        Thread.sleep(forTimeInterval: 1.0)
-        guard !desktop.isTerminated,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == desktop.processIdentifier
-        else {
+        let deadline = Date().addingTimeInterval(5)
+        repeat {
+            guard !desktop.isTerminated else {
+                throw ThreadSettingsControllerError.desktopUnavailable
+            }
+            desktop.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == desktop.processIdentifier {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+            try ensureCanContinue(shouldContinue)
+        } while Date() < deadline
+        AppLogger.write("Desktop remained background after bounded activation retries")
+        guard !desktop.isTerminated else {
             throw ThreadSettingsControllerError.desktopUnavailable
         }
+        throw ThreadSettingsControllerError.commandFailed("desktop frontmost")
     }
 
     private func selectVisibleThread(
