@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.0"
+VERSION="0.3.0"
 APP_PATH="$("$ROOT_DIR/scripts/build.sh")"
 ZIP_PATH="$ROOT_DIR/build/CodexUsageBar-v$VERSION.zip"
 

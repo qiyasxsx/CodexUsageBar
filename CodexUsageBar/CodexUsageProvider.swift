@@ -1,397 +1,348 @@
 import Foundation
 
-/// Reads the same ChatGPT rate-limit snapshot exposed to Codex itself.
-///
-/// One read-only app-server process is kept alive for the lifetime of the
-/// menu-bar app. The process emits sparse `account/rateLimits/updated`
-/// notifications, while `fetchUsage()` performs an occasional authoritative
-/// snapshot read when the app starts, when the menu opens, or on the slow
-/// fallback timer.
-final class CodexUsageProvider: UsageProvider, UsageUpdateSource, UsageLifecycleProvider, @unchecked Sendable {
+/// Reads the same ChatGPT rate-limit snapshot exposed by Codex App Server.
+/// The shared connection is also used by the governor's read-only thread
+/// discovery, so the menu-bar app still owns only one helper process.
+final class QuotaSnapshotGenerationGate: @unchecked Sendable {
     private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    var current: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    @discardableResult
+    func invalidate() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        if generation < UInt64.max {
+            generation += 1
+        }
+        return generation
+    }
+
+    func invalidate(ifCurrent candidate: UInt64) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == candidate else { return nil }
+        if generation < UInt64.max {
+            generation += 1
+        }
+        return generation
+    }
+
+    func accepts(_ candidate: UInt64) -> Bool {
+        current == candidate
+    }
+
+    func performIfCurrent<T>(_ candidate: UInt64, _ operation: () -> T) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == candidate else { return nil }
+        return operation()
+    }
+}
+
+/// Serializes complete account-bound reads. A newer read must never finish
+/// ahead of an older read and then be overwritten by the older response.
+actor UsageFullReadGate {
+    private var isHeld = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !isHeld {
+            isHeld = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        guard !waiters.isEmpty else {
+            isHeld = false
+            return
+        }
+        waiters.removeFirst().resume()
+    }
+}
+
+final class CodexUsageProvider: UsageProvider, UsageUpdateSource, QuotaSnapshotGenerationSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private let client: CodexAppServerClient
+    private let onAuthorizationInvalidatedSynchronously: @Sendable () -> Void
+    private let onAccountSessionInvalidated: @Sendable (_ accountChanged: Bool) -> Void
+    private let onQuotaSnapshotInvalidated: @Sendable (_ generation: UInt64) -> Void
+    private let quotaGenerationGate = QuotaSnapshotGenerationGate()
+    private let accountSessionGenerationGate = QuotaSnapshotGenerationGate()
+    private let fullReadGate = UsageFullReadGate()
+    private let accountReadGate = UsageFullReadGate()
     private let updatesStream: AsyncStream<UsageSnapshot>
     private let updatesContinuation: AsyncStream<UsageSnapshot>.Continuation
 
-    private var process: Process?
-    private var processIdentity: ObjectIdentifier?
-    private var inputPipe: Pipe?
-    private var outputPipe: Pipe?
-    private var readerTask: Task<Void, Never>?
-    private var processReady = false
-    private var nextRequestID = 1
-    private var pendingRequests: [Int: CheckedContinuation<[String: Any], Error>] = [:]
-    private var timeoutTasks: [Int: Task<Void, Never>] = [:]
+    private var observerID: UUID?
+    private var accountFingerprint: String?
     private var latestRateLimits: [String: Any]?
+    private var latestPlanType: String?
+    private var notificationRefreshInFlight = false
+    private var notificationRefreshRequested = false
 
-    init() {
+    init(
+        client: CodexAppServerClient,
+        onAuthorizationInvalidatedSynchronously: @escaping @Sendable () -> Void = {},
+        onAccountSessionInvalidated: @escaping @Sendable (_ accountChanged: Bool) -> Void = { _ in },
+        onQuotaSnapshotInvalidated: @escaping @Sendable (_ generation: UInt64) -> Void = { _ in }
+    ) {
+        self.client = client
+        self.onAuthorizationInvalidatedSynchronously = onAuthorizationInvalidatedSynchronously
+        self.onAccountSessionInvalidated = onAccountSessionInvalidated
+        self.onQuotaSnapshotInvalidated = onQuotaSnapshotInvalidated
         var continuation: AsyncStream<UsageSnapshot>.Continuation!
         updatesStream = AsyncStream { continuation = $0 }
         updatesContinuation = continuation
+        observerID = client.addObserver { [weak self] notification in
+            self?.handle(notification)
+        }
+    }
+
+    deinit {
+        if let observerID {
+            client.removeObserver(observerID)
+        }
+        updatesContinuation.finish()
     }
 
     var updates: AsyncStream<UsageSnapshot> {
         updatesStream
     }
 
+    var currentAccountFingerprint: String? {
+        withLockedState { accountFingerprint }
+    }
+
+    var currentQuotaGeneration: UInt64 {
+        quotaGenerationGate.current
+    }
+
+    func refreshAccountFingerprintForAuthorization() async throws -> String {
+        try await readVerifiedAccountFingerprint()
+    }
+
     func fetchUsage() async throws -> UsageSnapshot {
-        try await ensureProcess()
-
-        let response = try await request(
-            method: "account/rateLimits/read",
-            params: [:]
-        )
-
-        guard let rateLimits = codexRateLimits(from: response),
-              let snapshot = makeSnapshot(from: rateLimits)
-        else {
-            throw UsageProviderError.unreadableUsage
-        }
-
-        withLockedState {
-            latestRateLimits = rateLimits
-        }
-        return snapshot
-    }
-
-    func shutdown() {
-        stopProcess()
-        updatesContinuation.finish()
-    }
-
-    private func ensureProcess() async throws {
-        if isProcessReady() {
-            return
-        }
-
-        stopProcess()
-
-        guard let executablePath = Self.codexExecutablePath() else {
-            throw UsageProviderError.dataSourceUnavailable
-        }
-
-        let process = Process()
-        let inputPipe = Pipe()
-        let outputPipe = Pipe()
-        let processIdentity = ObjectIdentifier(process)
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = ["-s", "read-only", "-a", "untrusted", "app-server", "--stdio"]
-        process.standardInput = inputPipe
-        process.standardOutput = outputPipe
-        process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] _ in
-            self?.processDidTerminate(identity: processIdentity)
-        }
-
+        await fullReadGate.acquire()
         do {
-            try process.run()
+            let snapshot = try await fetchUsageSerially()
+            await fullReadGate.release()
+            return snapshot
         } catch {
-            throw UsageProviderError.appServerUnavailable
-        }
-
-        withLockedState {
-            self.process = process
-            self.processIdentity = processIdentity
-            self.inputPipe = inputPipe
-            self.outputPipe = outputPipe
-            self.processReady = false
-        }
-
-        let outputHandle = outputPipe.fileHandleForReading
-        readerTask = Task.detached { [weak self, outputHandle, processIdentity] in
-            do {
-                for try await line in outputHandle.bytes.lines {
-                    self?.handleLine(String(line))
-                }
-            } catch {
-                // Process termination resolves any pending request below.
-            }
-            self?.processDidTerminate(identity: processIdentity)
-        }
-
-        do {
-            _ = try await request(
-                method: "initialize",
-                params: [
-                    "clientInfo": [
-                        "name": "CodexUsageBar",
-                        "version": "0.2.0"
-                    ],
-                    "capabilities": [:]
-                ]
-            )
-            try sendNotification(method: "initialized", params: [:])
-
-            let accountResponse = try await request(
-                method: "account/read",
-                params: ["refreshToken": false]
-            )
-            guard let account = accountResponse["account"] as? [String: Any],
-                  account["type"] != nil
-            else {
-                throw UsageProviderError.notLoggedIn
-            }
-
-            withLockedState {
-                processReady = true
-            }
-        } catch {
-            stopProcess()
+            await fullReadGate.release()
             throw error
         }
     }
 
-    private func request(method: String, params: [String: Any]) async throws -> [String: Any] {
-        let requestID = nextID()
-        let message: [String: Any] = [
-            "id": requestID,
-            "method": method,
-            "params": params
-        ]
-        let data: Data
+    private func fetchUsageSerially() async throws -> UsageSnapshot {
+        let quotaGeneration = quotaGenerationGate.current
+        let verifiedAccountFingerprint = try await readVerifiedAccountFingerprint()
+        let response: [String: Any]
         do {
-            data = try JSONSerialization.data(withJSONObject: message)
+            response = try await client.request(method: "account/rateLimits/read")
+        } catch let error as AppServerClientError {
+            throw map(error)
         } catch {
             throw UsageProviderError.appServerUnavailable
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            guard let inputHandle = inputPipe?.fileHandleForWriting else {
-                lock.unlock()
-                continuation.resume(throwing: UsageProviderError.appServerUnavailable)
-                return
-            }
-
-            pendingRequests[requestID] = continuation
-            let timeoutTask = Task { [weak self] in
-                do {
-                    try await Task.sleep(nanoseconds: 8_000_000_000)
-                } catch {
-                    return
-                }
-                self?.timeoutRequest(requestID)
-            }
-            timeoutTasks[requestID] = timeoutTask
-            lock.unlock()
-
-            var payload = data
-            payload.append(10)
-            do {
-                try inputHandle.write(contentsOf: payload)
-            } catch {
-                self.failRequest(requestID, with: UsageProviderError.appServerUnavailable)
-            }
+        guard let rateLimits = Self.codexRateLimits(from: response) else {
+            throw UsageProviderError.unreadableUsage
         }
+        let confirmedAccountFingerprint = try await readVerifiedAccountFingerprint()
+        guard confirmedAccountFingerprint == verifiedAccountFingerprint else {
+            throw UsageProviderError.accountChangedDuringRead
+        }
+        guard quotaGenerationGate.accepts(quotaGeneration) else {
+            throw UsageProviderError.quotaChangedDuringRead
+        }
+
+        let planType = Self.string(rateLimits["planType"]) ?? withLockedState { latestPlanType }
+        guard let snapshot = Self.makeSnapshot(
+            from: rateLimits,
+            accountFingerprint: verifiedAccountFingerprint,
+            planType: planType,
+            quotaGeneration: quotaGeneration
+        ) else {
+            throw UsageProviderError.unreadableUsage
+        }
+
+        let accepted = withLockedState { () -> Bool in
+            guard quotaGenerationGate.accepts(quotaGeneration) else { return false }
+            latestRateLimits = rateLimits
+            latestPlanType = planType
+            return true
+        }
+        guard accepted else { throw UsageProviderError.quotaChangedDuringRead }
+        return snapshot
     }
 
-    private func sendNotification(method: String, params: [String: Any]) throws {
-        let message: [String: Any] = [
-            "method": method,
-            "params": params
-        ]
-        let data: Data
+    private func readVerifiedAccountFingerprint() async throws -> String {
+        await accountReadGate.acquire()
         do {
-            data = try JSONSerialization.data(withJSONObject: message)
+            let fingerprint = try await readVerifiedAccountFingerprintSerially()
+            await accountReadGate.release()
+            return fingerprint
         } catch {
-            throw UsageProviderError.appServerUnavailable
+            await accountReadGate.release()
+            throw error
         }
+    }
 
-        lock.lock()
-        guard let inputHandle = inputPipe?.fileHandleForWriting else {
-            lock.unlock()
-            throw UsageProviderError.appServerUnavailable
-        }
-        lock.unlock()
-
-        var payload = data
-        payload.append(10)
+    private func readVerifiedAccountFingerprintSerially() async throws -> String {
+        let requestSessionGeneration = accountSessionGenerationGate.current
+        let response: [String: Any]
         do {
-            try inputHandle.write(contentsOf: payload)
-        } catch {
-            throw UsageProviderError.appServerUnavailable
-        }
-    }
-
-    private func handleLine(_ line: String) {
-        guard let data = line.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data),
-              let message = object as? [String: Any]
-        else {
-            return
-        }
-
-        if let requestID = integer(message["id"]) {
-            if let error = message["error"] as? [String: Any] {
-                let text = error["message"] as? String ?? ""
-                failRequest(requestID, with: UsageProviderError.appServerRequestFailed(text))
-            } else if let result = message["result"] as? [String: Any] {
-                finishRequest(requestID, with: .success(result))
-            }
-        }
-
-        guard message["method"] as? String == "account/rateLimits/updated",
-              let params = message["params"] as? [String: Any],
-              let incoming = params["rateLimits"] as? [String: Any]
-        else {
-            return
-        }
-
-        lock.lock()
-        let merged = mergeRateLimits(latestRateLimits, with: incoming)
-        latestRateLimits = merged
-        lock.unlock()
-
-        if let snapshot = makeSnapshot(from: merged) {
-            updatesContinuation.yield(snapshot)
-        }
-    }
-
-    private func makeSnapshot(from rateLimits: [String: Any]) -> UsageSnapshot? {
-        if let limitID = rateLimits["limitId"] as? String, limitID != "codex" {
-            return nil
-        }
-
-        let windows = ["primary", "secondary"].compactMap { key -> (minutes: Int, usedPercent: Int, resetAt: Int?)? in
-            guard let window = rateLimits[key] as? [String: Any],
-                  let minutes = integer(window["windowDurationMins"]),
-                  let usedPercent = integer(window["usedPercent"]),
-                  minutes > 0
-            else {
-                return nil
-            }
-
-            return (
-                minutes: minutes,
-                usedPercent: usedPercent,
-                resetAt: integer(window["resetsAt"])
+            response = try await client.request(
+                method: "account/read",
+                params: ["refreshToken": false]
             )
+        } catch let error as AppServerClientError {
+            throw map(error)
+        } catch {
+            throw UsageProviderError.appServerUnavailable
         }
 
-        guard let week = windows.first(where: { $0.minutes >= 10_079 }) else {
-            return nil
+        guard let account = response["account"] as? [String: Any] else {
+            throw UsageProviderError.notLoggedIn
         }
-
-        let receivedAt = Date()
-        return UsageSnapshot(
-            weekWindowLabel: windowLabel(minutes: week.minutes),
-            weekWindowPercent: remainingPercent(fromUsedPercent: week.usedPercent),
-            weekWindowResetText: resetText(epochSeconds: week.resetAt),
-            sourceLoggedAt: receivedAt,
-            updatedAt: receivedAt
-        )
-    }
-
-    /// Newer app-server responses can carry multiple metered buckets. Prefer
-    /// the explicit Codex bucket and retain the historical single-bucket
-    /// field only for compatibility with older Codex versions.
-    private func codexRateLimits(from response: [String: Any]) -> [String: Any]? {
-        if let rateLimitsByLimitID = response["rateLimitsByLimitId"] as? [String: Any],
-           let codexRateLimits = rateLimitsByLimitID["codex"] as? [String: Any] {
-            return codexRateLimits
+        guard let fingerprint = AccountIdentity.fingerprint(fromAccount: account) else {
+            throw UsageProviderError.unsupportedAccount
         }
-
-        return response["rateLimits"] as? [String: Any]
-    }
-
-    private func processDidTerminate(identity: ObjectIdentifier) {
-        let terminatedState: ([Int: CheckedContinuation<[String: Any], Error>], [Int: Task<Void, Never>])? = withLockedState {
-            guard processIdentity == identity else {
-                return nil
+        let changed = withLockedState {
+            accountFingerprint != nil && accountFingerprint != fingerprint
+        }
+        if changed {
+            // Revoke every not-yet-started action before publishing the new
+            // account identity. Both generations also reject any old account
+            // or quota read that was already in flight.
+            onAuthorizationInvalidatedSynchronously()
+            guard let nextSessionGeneration = accountSessionGenerationGate.invalidate(
+                ifCurrent: requestSessionGeneration
+            ) else {
+                throw UsageProviderError.accountChangedDuringRead
             }
-
-            processReady = false
-            process = nil
-            processIdentity = nil
-            inputPipe = nil
-            outputPipe = nil
-            let pending = pendingRequests
-            pendingRequests.removeAll()
-            let timeoutTasks = self.timeoutTasks
-            self.timeoutTasks.removeAll()
-            return (pending, timeoutTasks)
+            let nextQuotaGeneration = quotaGenerationGate.invalidate()
+            guard accountSessionGenerationGate.performIfCurrent(nextSessionGeneration, {
+                withLockedState {
+                    accountFingerprint = fingerprint
+                    latestPlanType = Self.string(account["planType"])
+                    latestRateLimits = nil
+                }
+                return true
+            }) == true else {
+                throw UsageProviderError.accountChangedDuringRead
+            }
+            onQuotaSnapshotInvalidated(nextQuotaGeneration)
+            onAccountSessionInvalidated(true)
+            return fingerprint
         }
 
-        guard let (pending, timeoutTasks) = terminatedState else {
+        // The account notification handler advances this gate before clearing
+        // state. Holding the gate while committing makes a pre-notification
+        // response unable to restore an invalidated identity afterward.
+        guard accountSessionGenerationGate.performIfCurrent(requestSessionGeneration, {
+            withLockedState {
+                accountFingerprint = fingerprint
+                latestPlanType = Self.string(account["planType"])
+            }
+            return true
+        }) == true else {
+            throw UsageProviderError.accountChangedDuringRead
+        }
+        return fingerprint
+    }
+
+    private func handle(_ notification: AppServerNotification) {
+        if Self.isAccountSessionInvalidation(notification.method) {
+            onAuthorizationInvalidatedSynchronously()
+            accountSessionGenerationGate.invalidate()
+            let quotaGeneration = quotaGenerationGate.invalidate()
+            withLockedState {
+                accountFingerprint = nil
+                latestRateLimits = nil
+                latestPlanType = nil
+            }
+            onAccountSessionInvalidated(notification.method != "appServer/terminated")
+            onQuotaSnapshotInvalidated(quotaGeneration)
             return
         }
 
-        timeoutTasks.values.forEach { $0.cancel() }
-        pending.values.forEach { $0.resume(throwing: UsageProviderError.appServerUnavailable) }
-    }
-
-    private func stopProcess() {
-        let state: (Process?, Task<Void, Never>?, [Int: CheckedContinuation<[String: Any], Error>], [Int: Task<Void, Never>]) = withLockedState {
-            let process = self.process
-            let readerTask = self.readerTask
-            self.process = nil
-            self.processIdentity = nil
-            self.inputPipe = nil
-            self.outputPipe = nil
-            self.readerTask = nil
-            self.processReady = false
-            let pending = pendingRequests
-            pendingRequests.removeAll()
-            let timeoutTasks = self.timeoutTasks
-            self.timeoutTasks.removeAll()
-            return (process, readerTask, pending, timeoutTasks)
+        guard notification.method == "account/rateLimits/updated" else {
+            return
         }
+        // This synchronous callback shares the exact action-lease lock used
+        // to linearize Process.run. If a queue start already owns that lock,
+        // the notification is ordered after the start; otherwise it revokes
+        // the start before the quota generation changes.
+        onAuthorizationInvalidatedSynchronously()
+        let quotaGeneration = quotaGenerationGate.invalidate()
+        onQuotaSnapshotInvalidated(quotaGeneration)
+        scheduleFullRefreshFromNotification()
+    }
 
-        let (process, readerTask, pending, timeoutTasks) = state
-
-        readerTask?.cancel()
-        timeoutTasks.values.forEach { $0.cancel() }
-        pending.values.forEach { $0.resume(throwing: UsageProviderError.appServerUnavailable) }
-        if let process, process.isRunning {
-            process.terminate()
+    /// A rate-limit notification is a sparse signal, not a complete quota
+    /// snapshot. Coalesce bursts and immediately perform a full account-bound
+    /// read instead of assigning a false fresh timestamp to untouched buckets.
+    private func scheduleFullRefreshFromNotification() {
+        let shouldStart = withLockedState { () -> Bool in
+            if notificationRefreshInFlight {
+                notificationRefreshRequested = true
+                return false
+            }
+            notificationRefreshInFlight = true
+            return true
         }
-    }
+        guard shouldStart else { return }
 
-    private func isProcessReady() -> Bool {
-        withLockedState {
-            processReady && process?.isRunning == true
-        }
-    }
-
-    private func nextID() -> Int {
-        withLockedState {
-            defer { nextRequestID += 1 }
-            return nextRequestID
-        }
-    }
-
-    private func finishRequest(_ requestID: Int, with result: Result<[String: Any], Error>) {
-        lock.lock()
-        let continuation = pendingRequests.removeValue(forKey: requestID)
-        let timeoutTask = timeoutTasks.removeValue(forKey: requestID)
-        lock.unlock()
-
-        timeoutTask?.cancel()
-        continuation?.resume(with: result)
-    }
-
-    private func failRequest(_ requestID: Int, with error: Error) {
-        finishRequest(requestID, with: .failure(error))
-    }
-
-    private func timeoutRequest(_ requestID: Int) {
-        failRequest(requestID, with: UsageProviderError.appServerTimeout)
-    }
-
-    private static func mergeRateLimits(_ existing: [String: Any]?, with incoming: [String: Any]) -> [String: Any] {
-        var result = existing ?? [:]
-        for (key, value) in incoming {
-            if let incomingDictionary = value as? [String: Any],
-               let existingDictionary = result[key] as? [String: Any] {
-                result[key] = mergeRateLimits(existingDictionary, with: incomingDictionary)
-            } else {
-                result[key] = value
+        Task { [weak self] in
+            guard let self else { return }
+            while true {
+                do {
+                    let snapshot = try await self.fetchUsage()
+                    if self.quotaGenerationGate.accepts(snapshot.quotaGeneration) {
+                        self.updatesContinuation.yield(snapshot)
+                    }
+                } catch UsageProviderError.quotaChangedDuringRead {
+                    // A newer notification owns the next full read. The loop
+                    // below observes notificationRefreshRequested and repeats
+                    // without publishing this stale generation.
+                } catch {
+                    AppLogger.write("notification-triggered full quota refresh failed: \(error.localizedDescription)")
+                }
+                let shouldRepeat = self.withLockedState { () -> Bool in
+                    if self.notificationRefreshRequested {
+                        self.notificationRefreshRequested = false
+                        return true
+                    }
+                    self.notificationRefreshInFlight = false
+                    return false
+                }
+                guard shouldRepeat else { return }
             }
         }
-        return result
     }
 
-    private func mergeRateLimits(_ existing: [String: Any]?, with incoming: [String: Any]) -> [String: Any] {
-        Self.mergeRateLimits(existing, with: incoming)
+    private func map(_ error: AppServerClientError) -> UsageProviderError {
+        switch error {
+        case .executableUnavailable:
+            return .dataSourceUnavailable
+        case .timeout:
+            return .appServerTimeout
+        case let .requestFailed(message):
+            return .appServerRequestFailed(message)
+        case .processUnavailable, .malformedResponse:
+            return .appServerUnavailable
+        }
     }
 
     private func withLockedState<T>(_ body: () -> T) -> T {
@@ -400,56 +351,131 @@ final class CodexUsageProvider: UsageProvider, UsageUpdateSource, UsageLifecycle
         return body()
     }
 
-    private static func integer(_ value: Any?) -> Int? {
-        if let value = value as? Int {
-            return value
+    static func makeSnapshot(
+        from rateLimits: [String: Any],
+        accountFingerprint: String,
+        planType: String? = nil,
+        quotaGeneration: UInt64 = 0,
+        now: Date = Date()
+    ) -> UsageSnapshot? {
+        if let limitID = string(rateLimits["limitId"]), limitID != "codex" {
+            return nil
         }
-        if let value = value as? NSNumber {
-            return value.intValue
+
+        let limitID = string(rateLimits["limitId"]) ?? "codex"
+        let declaredWindowKeys = rateLimits.keys.filter { key in
+            if key == "primary" || key == "secondary" {
+                guard let value = rateLimits[key] else { return false }
+                return !(value is NSNull)
+            }
+            guard let value = rateLimits[key] as? [String: Any] else { return false }
+            return value["windowDurationMins"] != nil
+                || value["usedPercent"] != nil
+        }.sorted()
+        guard !declaredWindowKeys.isEmpty else { return nil }
+
+        let buckets: [QuotaBucket] = declaredWindowKeys.map { key in
+            guard let window = rateLimits[key] as? [String: Any],
+                  let minutes = number(window["windowDurationMins"]),
+                  let usedPercent = number(window["usedPercent"]),
+                  let resetSeconds = number(window["resetsAt"]),
+                  minutes.isFinite,
+                  minutes > 0,
+                  minutes <= 10 * 366 * 24 * 60,
+                  usedPercent.isFinite,
+                  resetSeconds.isFinite,
+                  resetSeconds >= 0,
+                  resetSeconds <= 4_102_444_800
+            else {
+                return QuotaBucket(
+                    id: "\(limitID).\(key)",
+                    windowID: "\(limitID).\(key).invalid",
+                    usedPercent: 100,
+                    resetAt: .distantPast,
+                    duration: 0,
+                    sourceLoggedAt: now,
+                    isValid: false
+                )
+            }
+
+            let duration = minutes * 60
+            let resetAt = Date(timeIntervalSince1970: resetSeconds)
+            return QuotaBucket(
+                id: "\(limitID).\(key)",
+                windowID: "\(limitID).\(key).\(resetSeconds).\(minutes)",
+                usedPercent: usedPercent,
+                resetAt: resetAt,
+                duration: duration,
+                sourceLoggedAt: now,
+                isValid: usedPercent >= 0 && usedPercent <= 100 && resetAt > now
+            )
         }
-        if let value = value as? String {
-            return Int(value)
+
+        return UsageSnapshot(
+            buckets: buckets,
+            accountFingerprint: accountFingerprint,
+            rateLimitReachedType: string(rateLimits["rateLimitReachedType"]),
+            spendControlReached: boolean(rateLimits["spendControlReached"]),
+            planType: string(rateLimits["planType"]) ?? planType,
+            sourceLoggedAt: now,
+            updatedAt: now,
+            quotaGeneration: quotaGeneration
+        )
+    }
+
+    static func isAccountSessionInvalidation(_ method: String) -> Bool {
+        method == "appServer/terminated"
+            || method == "account/updated"
+            || method == "account/login/completed"
+            || method == "account/logout/completed"
+    }
+
+    static func codexRateLimits(from response: [String: Any]) -> [String: Any]? {
+        if let byID = response["rateLimitsByLimitId"] as? [String: Any],
+           let codex = byID["codex"] as? [String: Any] {
+            return codex
         }
+        return response["rateLimits"] as? [String: Any]
+    }
+
+    static func merge(_ existing: [String: Any], with incoming: [String: Any]) -> [String: Any] {
+        var result = existing
+        for (key, value) in incoming {
+            if let incomingDictionary = value as? [String: Any],
+               let existingDictionary = result[key] as? [String: Any] {
+                result[key] = merge(existingDictionary, with: incomingDictionary)
+            } else {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    static func mergeSparseUpdateForTesting(
+        baseline: [String: Any]?,
+        incoming: [String: Any]
+    ) -> [String: Any]? {
+        guard let baseline else { return nil }
+        return merge(baseline, with: incoming)
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        if let value = value as? Double { return value }
+        if let value = value as? Int { return Double(value) }
+        if let value = value as? NSNumber { return value.doubleValue }
+        if let value = value as? String { return Double(value) }
         return nil
     }
 
-    private func integer(_ value: Any?) -> Int? {
-        Self.integer(value)
+    private static func string(_ value: Any?) -> String? {
+        if value is NSNull { return nil }
+        return value as? String
     }
 
-    private func remainingPercent(fromUsedPercent usedPercent: Int) -> Int {
-        min(100, max(0, 100 - usedPercent))
-    }
-
-    private func resetText(epochSeconds: Int?) -> String {
-        guard let epochSeconds else {
-            return "--"
-        }
-
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日"
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epochSeconds)))
-    }
-
-    private func windowLabel(minutes: Int) -> String {
-        "\(max(1, Int(ceil(Double(minutes) / 10_080)))) 周"
-    }
-
-    private static func codexExecutablePath() -> String? {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        var candidates = [
-            ProcessInfo.processInfo.environment["CODEX_BIN"],
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            "\(home)/Applications/ChatGPT.app/Contents/Resources/codex",
-            "\(home)/Applications/Codex.app/Contents/Resources/codex"
-        ].compactMap { $0 }
-
-        if let pathValue = ProcessInfo.processInfo.environment["PATH"] {
-            candidates.append(contentsOf: pathValue.split(separator: ":").map { "\($0)/codex" })
-        }
-
-        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    private static func boolean(_ value: Any?) -> Bool? {
+        if value is NSNull { return nil }
+        if let value = value as? Bool { return value }
+        if let value = value as? NSNumber { return value.boolValue }
+        return nil
     }
 }

@@ -18,8 +18,10 @@ swiftc \
   -target arm64-apple-macos13.0 \
   -module-cache-path "$MODULE_CACHE_DIR" \
   -framework AppKit \
+  -framework ApplicationServices \
   -framework SwiftUI \
   -framework Combine \
+  -framework ServiceManagement \
   "$ROOT_DIR/CodexUsageBar/"*.swift \
   -o "$MACOS_DIR/$APP_NAME"
 
@@ -41,9 +43,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.3.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>
@@ -53,5 +55,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+cp "$ROOT_DIR/scripts/calibrate-controller.sh" "$RESOURCES_DIR/calibrate-controller.sh"
+chmod +x "$RESOURCES_DIR/calibrate-controller.sh"
 
 echo "$APP_DIR"

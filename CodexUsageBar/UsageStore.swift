@@ -8,12 +8,15 @@ final class UsageStore: ObservableObject {
     @Published private(set) var errorMessage: String?
 
     private let provider: UsageProvider
+    private let quotaGenerationSource: QuotaSnapshotGenerationSource?
     private let timeFormatter: DateFormatter
     private var refreshGeneration = 0
+    private var minimumQuotaGeneration: UInt64 = 0
     private var updateTask: Task<Void, Never>?
 
     init(provider: UsageProvider) {
         self.provider = provider
+        self.quotaGenerationSource = provider as? QuotaSnapshotGenerationSource
         self.timeFormatter = DateFormatter()
         self.timeFormatter.locale = Locale(identifier: "zh_CN")
         self.timeFormatter.dateFormat = "HH:mm"
@@ -25,7 +28,7 @@ final class UsageStore: ObservableObject {
                     guard !Task.isCancelled else {
                         return
                     }
-                    self?.applyPushedSnapshot(snapshot)
+                    self?.applyPushedSnapshot(snapshot, supersedesRefresh: true)
                 }
             }
         }
@@ -87,7 +90,7 @@ final class UsageStore: ObservableObject {
                 return
             }
 
-            applyPushedSnapshot(nextSnapshot)
+            applyPushedSnapshot(nextSnapshot, supersedesRefresh: false)
         } catch {
             guard generation == refreshGeneration else {
                 return
@@ -104,10 +107,40 @@ final class UsageStore: ObservableObject {
         (provider as? UsageLifecycleProvider)?.shutdown()
     }
 
-    private func applyPushedSnapshot(_ nextSnapshot: UsageSnapshot) {
+    func invalidateAccountSession() {
+        refreshGeneration += 1
+        isLoading = false
+        snapshot = nil
+        errorMessage = "Codex 账号会话已变化，正在重新核验"
+    }
+
+    func invalidateQuotaSnapshot(generation: UInt64) {
+        refreshGeneration += 1
+        isLoading = false
+        minimumQuotaGeneration = max(minimumQuotaGeneration, generation)
+        snapshot = nil
+        errorMessage = "额度发生变化，正在执行完整核验"
+    }
+
+    private func applyPushedSnapshot(
+        _ nextSnapshot: UsageSnapshot,
+        supersedesRefresh: Bool
+    ) {
+        guard nextSnapshot.quotaGeneration >= minimumQuotaGeneration else {
+            return
+        }
+        if let quotaGenerationSource,
+           nextSnapshot.quotaGeneration != quotaGenerationSource.currentQuotaGeneration {
+            return
+        }
         if let currentSnapshot = snapshot,
            nextSnapshot.sourceLoggedAt < currentSnapshot.sourceLoggedAt {
             return
+        }
+
+        if supersedesRefresh {
+            refreshGeneration += 1
+            isLoading = false
         }
 
         snapshot = nextSnapshot
